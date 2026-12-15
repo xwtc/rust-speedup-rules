@@ -1,0 +1,40 @@
+name: Update 302 rules
+
+on:
+  schedule:
+    # Daily at 02:30 UTC (10:30 Asia/Shanghai).
+    - cron: '30 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out rules repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Fetch, validate and sign snapshot
+        env:
+          RULES_SIGNING_KEY: ${{ secrets.RULES_SIGNING_KEY }}
+        run: node scripts/build.mjs
+
+      - name: Commit new snapshot
+        run: |
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "No rule changes to publish."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          version=$(git status --porcelain | awk '/snapshots\/snapshot-/ {print $2}' | head -n1)
+          git commit -m "Update S302 rules (${version:-snapshot})"
+          git push
