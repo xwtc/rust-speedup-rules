@@ -39,10 +39,15 @@ repository; this repository only contains rule data and the build script).
 
 ## Pull URLs (used by the app, in order)
 
-1. `https://cdn.jsdelivr.net/gh/xwtc/rust-speedup-rules@main/latest.json`
-2. `https://raw.githubusercontent.com/xwtc/rust-speedup-rules/main/latest.json`
+1. `https://gcore.jsdelivr.net/gh/xwtc/rust-speedup-rules@main/`
+2. `https://testingcf.jsdelivr.net/gh/xwtc/rust-speedup-rules@main/`
+3. `https://cdn.jsdelivr.net/gh/xwtc/rust-speedup-rules@main/`
+4. `https://api.github.com/repos/xwtc/rust-speedup-rules/contents/` (raw media type, fallback)
 
-Snapshot paths in the payload are relative to these bases.
+`gcore`/`testingcf` are not intercepted by any rule, so update checks work while Hosts/DNS
+takeover is active. Snapshot paths in the payload are relative to these bases. No extra
+configuration is needed from the user; the app tries them in order and verifies the Ed25519
+signature, payload hash and rules SHA before staging anything.
 
 ## Manual rebuild
 
