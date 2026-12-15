@@ -8,12 +8,17 @@ repository; this repository only contains rule data and the build script).
 
 - `latest.json` — signed update manifest. `payload` is base64 canonical JSON; `signature` is an
   Ed25519 signature over the decoded payload bytes; `payloadSha256` matches those bytes.
+- `rules.ini` — the complete **plaintext** rule set: official S302 rules decrypted with the S302
+  key (`Json` fields become `Caddyfile = ...`), plus the SOOP overlay. No XOR/base64 rule payload
+  remains. Its SHA-256 is published as `rules.sha256` in the manifest; the app compares this
+  against the SHA-256 of its local plaintext rules to decide whether an update is needed.
 - `snapshots/snapshot-<upstream Last_update>-<sha8>.json` — processed rule snapshot consumed by the
-  app (same schema as `dist/snapshot-real.json`).
+  app (`ini` is identical to `rules.ini`; same schema as `dist/snapshot-real.json`).
 - `changelog/<version>.md` — rule-count and rule-id diff against the previous snapshot.
 - `overlay/s302-soop.ini` — maintained SOOP overlay merged into every snapshot.
-- `scripts/build.mjs` — fetch official `S302_rules.ini`, validate/decode every `Json` section,
-  merge the overlay, compute counts, build the snapshot, sign `latest.json`.
+- `scripts/build.mjs` — fetch official `S302_rules.ini`, decrypt every `Json` section with the S302
+  key, merge the SOOP overlay into complete plaintext rules, compute the rules SHA-256, build the
+  snapshot and sign `latest.json`.
 - `.github/workflows/rules.yml` — daily scheduled/manual update workflow.
 
 ## Source and trust
@@ -24,9 +29,11 @@ repository; this repository only contains rule data and the build script).
   `de19423e99d16d109aa5c8e4fc975310f55d7738ee5583c2ce3533cbc4227819` is embedded in rust-speedup.
   The private key is stored only in this repository's `RULES_SIGNING_KEY` Actions secret.
 - The workflow refuses to publish when decoding/validation fails or when rule/host counts drop
-  sharply; the previous snapshot stays current on failure. The app verifies the signature, payload
-  hash, snapshot SHA-256/size, and parses the snapshot before staging it; it is applied on the next
-  start/reload.
+  sharply; the previous snapshot stays current on failure. The app verifies the manifest signature,
+  payload hash, `rules.sha256` against the downloaded complete plaintext rules, snapshot
+  SHA-256/size/schema, and parses the snapshot before staging it; it is applied on the next
+  start/reload. Local rule processing is not performed by the app: it only consumes these
+  already-processed rules.
 - Rule data comes from S302's official source; keep the upstream version/source metadata for
   attribution. No S302 binaries or closed-source components are stored here.
 
