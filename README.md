@@ -61,6 +61,18 @@ repository; this repository only contains rule data and the build script).
   因 SNI 不匹配导致的失败；其余 GitHub 块同样以原始 Host 作为 SNI。
 - **`127.0.0.1:{f_listen_port}` 占位符**：`battlemetrics`、`civitai_download`（b2）等
   规则里的“回退直连”上游不是真实本地地址，改为该块首个域名的直连上游。
+- **Twitch**：`id.twitch.tv` 改走 `twitch.map.fastly.net` 前沿（SNI 为该前沿域名、跳过证书
+  校验）；`usher.ttvnw.net` 改直连；`extensions-discovery-images.twitch.tv` 改走其 CloudFront
+  分发域名；`assets.help.twitch.tv` 改用可用的 `asttv.steam302.xyz`。`passport`/`pubsub-edge`/
+  `irc-ws-r`/`id-cdn`/`discuss.dev` 仍是已失效的 S302 中继，直连不可达，暂无可用替代。
+- **HuggingFace**：`status`（BetterUptime）与 `home`（Okta）上游证书与 SNI 不匹配，启用
+  `tls_insecure_skip_verify`；`hf.co` 块追加直连 `https://hf.co`（通配子域仍保留 CloudFront）。
+- **Yandex Disk API**：`api.disk.yandex.net` 证书主机名不匹配，启用 `tls_insecure_skip_verify`。
+- **Parsec**：去掉 `reverse_proxy @websockets` 的 matcher（与默认反代同一上游池），修复普通
+  HTTP 请求被“no matcher matched”拒绝的问题。
+- **失效上游裁剪**：构建时从多上游块中剔除已确认 NXDOMAIN/不可达的别名（`1/2.ghedu`、
+  `1/3.ghcontent`、`3.ghcodel`、`gt03/04/05/08/09`、`gs08/09`、`dlds2`、`dldsn3` 等），
+  避免重试预算耗在死节点上；若剔除后为空则保留原列表。
 
 快照额外包含 `defaultEnabled`（62 条）和 `alternatives`（9 组重复/备选规则）。S302 默认不勾选
 这些重复项：`Steam_store_unlock`、`Steam_community_unlock`、`Steam_API_unlock`、

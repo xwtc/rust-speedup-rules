@@ -38,6 +38,26 @@ const STEAM_CDN_UPSTREAMS = [
   'steamcommunity-a.akamaihd.net.edgesuite.net',
 ];
 const GOOGLE_AJAX_RELAYS = Array.from({ length: 10 }, (_, i) => `gt${String(i + 1).padStart(2, '0')}.steam302.xyz`);
+// S302 alias/relay hosts observed to be NXDOMAIN or permanently unreachable. Dropping them from
+// multi-upstream blocks avoids burning the lb_try budget on dead candidates; blocks that would
+// become empty are left untouched.
+const DEAD_UPSTREAMS = new Set([
+  '1.ghedu.steam302.xyz',
+  '2.ghedu.steam302.xyz',
+  '1.ghcontent.steam302.xyz',
+  '3.ghcontent.steam302.xyz',
+  '3.ghcodel.steam302.xyz',
+  'ashelpttv.steam302.xyz',
+  'dlds2.steam302.xyz',
+  'dldsn3.steam302.xyz',
+  'gt03.steam302.xyz',
+  'gt04.steam302.xyz',
+  'gt05.steam302.xyz',
+  'gt08.steam302.xyz',
+  'gt09.steam302.xyz',
+  'gs08.steam302.xyz',
+  'gs09.steam302.xyz',
+]);
 // Rules S302 keeps off by default because another rule already covers the same hosts (or is the
 // preferred variant). Our UI still lists them so they can be enabled explicitly.
 const DEFAULT_OFF_RULES = {
@@ -175,6 +195,86 @@ function setCaddy(section, caddy) {
 
 function indentOf(line) {
   return line.slice(0, line.length - line.trimStart().length);
+}
+
+function enableInsecure(lines) {
+  if (lines.some((line) => /^\s*tls_insecure_skip_verify\s*$/.test(line))) return lines;
+  const out = lines.slice();
+  const transport = out.findIndex((line) => /^\s*transport\s+http\s*\{\s*$/.test(line));
+  if (transport >= 0) {
+    for (let i = transport + 1; i < out.length; i += 1) {
+      if (/^\s*tls\s*$/.test(out[i])) {
+        out.splice(i + 1, 0, `${indentOf(out[i])}tls_insecure_skip_verify`);
+        return out;
+      }
+      if (/^\s*\}\s*$/.test(out[i])) break;
+    }
+  }
+  let last = out.length - 1;
+  while (last >= 0 && out[last].trim() === '') last -= 1;
+  out.splice(last, 0, '    tls_insecure_skip_verify');
+  return out;
+}
+
+function appendUpstream(lines, url) {
+  return lines.map((line) => {
+    if (!/^\s*reverse_proxy\s/.test(line) || line.includes(url)) return line;
+    const indent = indentOf(line);
+    const suffix = line.trim().endsWith('{') ? ' {' : '';
+    const body = line
+      .trim()
+      .replace(/^reverse_proxy\s*/, '')
+      .replace(/\s*\{\s*$/, '')
+      .trim();
+    return `${indent}reverse_proxy ${body} ${url}${suffix}`;
+  });
+}
+
+function replaceUpstreams(lines, urls, replacement) {
+  return lines.map((line) => {
+    if (!/^\s*reverse_proxy\s/.test(line)) return line;
+    const indent = indentOf(line);
+    const suffix = line.trim().endsWith('{') ? ' {' : '';
+    const tokens = line
+      .trim()
+      .replace(/^reverse_proxy\s*/, '')
+      .replace(/\s*\{\s*$/, '')
+      .split(/\s+/)
+      .filter(Boolean);
+    let changed = false;
+    const next = tokens.map((token) => {
+      if (urls.some((url) => token === url || token.startsWith(`${url}/`))) {
+        changed = true;
+        return replacement;
+      }
+      return token;
+    });
+    return changed ? `${indent}reverse_proxy ${[...new Set(next)].join(' ')}${suffix}` : line;
+  });
+}
+
+function pruneDeadUpstreams(lines) {
+  return lines.map((line) => {
+    if (!/^\s*reverse_proxy\s/.test(line)) return line;
+    const indent = indentOf(line);
+    const suffix = line.trim().endsWith('{') ? ' {' : '';
+    const tokens = line
+      .trim()
+      .replace(/^reverse_proxy\s*/, '')
+      .replace(/\s*\{\s*$/, '')
+      .split(/\s+/)
+      .filter(Boolean);
+    let urls = 0;
+    const kept = tokens.filter((token) => {
+      if (!token.startsWith('http')) return true;
+      urls += 1;
+      const host = token.replace(/^https?:\/\//, '').split('/')[0].split(':')[0];
+      return !DEAD_UPSTREAMS.has(host);
+    });
+    const urlsKept = kept.filter((token) => token.startsWith('http')).length;
+    if (urls === 0 || urlsKept === 0 || urlsKept === urls) return line;
+    return `${indent}reverse_proxy ${kept.join(' ')}${suffix}`;
+  });
 }
 
 // Rewrite one top-level Caddy block. All host/port/header/matcher semantics stay in the rule;
@@ -352,6 +452,71 @@ function fixBlock(block, ruleId) {
       );
     }
   }
+  const rule = ruleId.toLowerCase();
+  // TLS chain/SNI mismatches on CNAME-fronted blocks: S302 ships these with commented-out
+  // skip-verify; enable it where the origin certificate does not match the upstream SNI.
+  if (
+    rule === 'huggingface' &&
+    (text.includes('statuspage.betteruptime.com') ||
+      text.includes('hugging-face.customdomains.okta.com'))
+  ) {
+    return enableInsecure(lines);
+  }
+  if (rule === 'yandex_disk' && text.includes('api.disk.yandex.net')) {
+    return enableInsecure(lines);
+  }
+  // hf.co bare host is directly reachable; keep CloudFront fronts for the wildcard hosts.
+  if (
+    rule === 'huggingface_download' &&
+    text.includes('c.media-amazon.com') &&
+    text.includes('*.hf.co')
+  ) {
+    return appendUpstream(lines, 'https://hf.co');
+  }
+  if (rule === 'twitch') {
+    if (/^https:\/\/id\.twitch\.tv:/m.test(text)) {
+      const out = replaceUpstreams(
+        lines,
+        ['https://2973c6ca0e111662ed293b57dbae9fbf.steam302.xyz'],
+        'https://twitch.map.fastly.net',
+      );
+      return out.map((line) =>
+        line.replace(/tls_server_name\s+"?ttv"?\s*$/, 'tls_server_name twitch.map.fastly.net'),
+      );
+    }
+    if (/^https:\/\/usher\.ttvnw\.net:/m.test(text)) {
+      return replaceUpstreams(
+        lines,
+        ['https://634d6519809b2734de8cc8aa317c7f28.steam302.xyz'],
+        'https://usher.ttvnw.net',
+      );
+    }
+    if (/^https:\/\/extensions-discovery-images\.twitch\.tv:/m.test(text)) {
+      return replaceUpstreams(
+        lines,
+        [
+          'https://c.media-amazon.com',
+          'https://ml.media-amazon.com',
+          'https://a0.awsstatic.com',
+          'https://pv.media-amazon.com',
+        ],
+        'https://d3m1uefep57n8q.cloudfront.net',
+      );
+    }
+    if (/^https:\/\/assets\.help\.twitch\.tv:/m.test(text)) {
+      return lines.map((line) =>
+        line
+          .replaceAll('https://ashelpttv.steam302.xyz', 'https://asttv.steam302.xyz')
+          .replaceAll('ashelpttv.steam302.xyz', 'asttv.steam302.xyz'),
+      );
+    }
+  }
+  // parsec combines a websocket-scoped reverse_proxy with a default one; our route table keeps
+  // one route per site block, so drop the scoped matcher (same upstream pool/headers) to let
+  // normal HTTP requests match too.
+  if (rule === 'parsec') {
+    return lines.map((line) => line.replace(/reverse_proxy\s+@websockets\s+/, 'reverse_proxy '));
+  }
   return lines;
 }
 
@@ -367,13 +532,16 @@ function fixCaddy(text, ruleId) {
       const block = [];
       for (; index < lines.length; index += 1) {
         block.push(lines[index]);
-        depth += (lines[index].match(/\{/g) || []).length - (lines[index].match(/\}/g) || []).length;
+        // Comments may contain unbalanced braces (e.g. a commented-out reverse_proxy block);
+        // never let those affect block boundaries.
+        const code = lines[index].split('#')[0];
+        depth += (code.match(/\{/g) || []).length - (code.match(/\}/g) || []).length;
         if (depth <= 0) {
           index += 1;
           break;
         }
       }
-      out.push(...fixBlock(block, ruleId));
+      out.push(...pruneDeadUpstreams(fixBlock(block, ruleId)));
       continue;
     }
     out.push(line);
