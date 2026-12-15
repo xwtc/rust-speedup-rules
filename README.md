@@ -39,15 +39,18 @@ repository; this repository only contains rule data and the build script).
 
 ## Pull URLs (used by the app, in order)
 
-1. `https://gcore.jsdelivr.net/gh/xwtc/rust-speedup-rules@main/`
-2. `https://testingcf.jsdelivr.net/gh/xwtc/rust-speedup-rules@main/`
-3. `https://cdn.jsdelivr.net/gh/xwtc/rust-speedup-rules@main/`
-4. `https://api.github.com/repos/xwtc/rust-speedup-rules/contents/` (raw media type, fallback)
+1. `https://api.github.com/repos/xwtc/rust-speedup-rules/contents/` (`Accept: application/vnd.github.raw`)
+2. `https://gcore.jsdelivr.net/gh/xwtc/rust-speedup-rules@main/`
+3. `https://testingcf.jsdelivr.net/gh/xwtc/rust-speedup-rules@main/`
+4. `https://cdn.jsdelivr.net/gh/xwtc/rust-speedup-rules@main/`
+5. `https://raw.githubusercontent.com/xwtc/rust-speedup-rules/main/`
 
-`gcore`/`testingcf` are not intercepted by any rule, so update checks work while Hosts/DNS
-takeover is active. Snapshot paths in the payload are relative to these bases. No extra
-configuration is needed from the user; the app tries them in order and verifies the Ed25519
-signature, payload hash and rules SHA before staging anything.
+GitHub API raw is fastest and works both directly and through the local proxy when the github rule
+is enabled (the app trusts the local CA for update requests). jsDelivr edges are fallbacks; some
+networks block them. API anonymous rate limit is 60/hour, enough for one check per service start.
+Snapshot paths in the payload are relative to these bases. No extra configuration is needed from
+the user; the app tries them in order and verifies the Ed25519 signature, payload hash and rules SHA
+before staging anything.
 
 ## Manual rebuild
 
