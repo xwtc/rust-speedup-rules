@@ -28,6 +28,29 @@ const RULES_FILE = path.join(ROOT, 'rules.ini');
 const XOR_KEY = Buffer.from('SteamCommunity 302\x124Vx', 'latin1');
 const MIN_APP_VERSION = '0.1.0';
 const RULES_SOURCE = 'xwtc/rust-speedup-rules';
+// Akamai edge front used by S302 for Steam CDN / Steam-hosted pages. Hosts are still routed by
+// the original Host header; the TLS SNI is this front domain (S302's "上游域名(Steam相关)").
+const STEAM_FRONT = 'img-s-msn-com.akamaized.net';
+const STEAM_CDN_UPSTREAMS = [
+  'steamuserimages-a.akamaihd.net.edgesuite.net',
+  'steamstore-a.akamaihd.net.edgesuite.net',
+  'eaassets-a.akamaihd.net.edgesuite.net',
+  'steamcommunity-a.akamaihd.net.edgesuite.net',
+];
+const GOOGLE_AJAX_RELAYS = Array.from({ length: 10 }, (_, i) => `gt${String(i + 1).padStart(2, '0')}.steam302.xyz`);
+// Rules S302 keeps off by default because another rule already covers the same hosts (or is the
+// preferred variant). Our UI still lists them so they can be enabled explicitly.
+const DEFAULT_OFF_RULES = {
+  steam_store_unlock: 'Steam_store',
+  steam_community_unlock: 'Steam_community',
+  steam_api_unlock: 'Steam_API',
+  steamchat_unlock: 'steamchat',
+  steam_broadcast_redir_unlock: 'Steam_broadcast_redir',
+  discord_2: 'discord',
+  modio: 'modio_2',
+  jsdelivr_fastly: 'jsdelivr_cloudflare',
+  nexusmods_ech: 'nexusmods',
+};
 
 function fail(message) {
   console.error(`ERROR: ${message}`);
@@ -139,6 +162,217 @@ function plaintextSections(sections) {
     }
     return { name: section.name, entries, fields, caddy };
   });
+}
+
+function setCaddy(section, caddy) {
+  section.caddy = caddy;
+  const escaped = escapeCaddy(caddy);
+  section.fields.Caddyfile = escaped;
+  for (const entry of section.entries) {
+    if (entry[0] && entry[0].toLowerCase() === 'caddyfile') entry[1] = escaped;
+  }
+}
+
+function indentOf(line) {
+  return line.slice(0, line.length - line.trimStart().length);
+}
+
+// Rewrite one top-level Caddy block. All host/port/header/matcher semantics stay in the rule;
+// only upstream selection is repaired where the S302 rule depends on unreachable CDN edges.
+function fixBlock(block, ruleId) {
+  const text = block.join('\n');
+  const lines = block.slice();
+  const hasSteamCdn = STEAM_CDN_UPSTREAMS.some((host) => text.includes(`://${host}`));
+  const steamFront =
+    hasSteamCdn &&
+    (/^\s*dynamic a\s/m.test(text) || /tls_server_name\s+"?\{up_stream_domain\}"?/.test(text));
+  if (steamFront) {
+    // S302 resolves the Steam CDN CNAMEs to Akamai edge IPs but uses the Akamai front SNI.
+    // Pinning to img-s-msn-com.akamaized.net reproduces that behavior without dead IPs.
+    // Cloudflare/Fastly Steam CDN hosts and Spotify's scdn.co are reachable directly and must
+    // keep their own SNI; sending them to the Akamai front only produces 400/403.
+    let target = STEAM_FRONT;
+    if (ruleId === 'imgfix' && /cloudflare\.steamstatic\.com/.test(text)) {
+      target = 'cdn.cloudflare.steamstatic.com';
+    } else if (ruleId === 'imgfix_fastly') {
+      target = 'cdn.fastly.steamstatic.com';
+    } else if (ruleId === 'Spotify') {
+      target = 'i.scdn.co';
+    }
+    const out = [];
+    let hasHostHeader = false;
+    let reverseIndent = '    ';
+    let changedAny = false;
+    for (const raw of lines) {
+      const trimmed = raw.trim();
+      const indent = indentOf(raw);
+      if (/^reverse_proxy\s/.test(trimmed)) {
+        reverseIndent = indent;
+        const suffix = trimmed.endsWith('{') ? ' {' : '';
+        const body = trimmed.replace(/^reverse_proxy\s*/, '').replace(/\s*\{\s*$/, '');
+        const tokens = body.split(/\s+/).filter(Boolean);
+        const rewritten = [];
+        let replaced = false;
+        for (const token of tokens) {
+          if (token.startsWith('http')) {
+            const host = token.replace(/^https?:\/\//, '').split('/')[0].split(':')[0];
+            if (STEAM_CDN_UPSTREAMS.includes(host)) {
+              if (!rewritten.includes(`https://${target}`)) {
+                rewritten.push(`https://${target}`);
+              }
+              replaced = true;
+              continue;
+            }
+          }
+          rewritten.push(token);
+        }
+        if (replaced) {
+          changedAny = true;
+          out.push(`${indent}reverse_proxy ${rewritten.join(' ')}${suffix}`);
+        } else {
+          out.push(raw);
+        }
+        continue;
+      }
+      if (changedAny && /^dynamic a\s/.test(trimmed)) continue;
+      if (changedAny && /^tls_server_name\s/.test(trimmed)) {
+        out.push(`${indent}tls_server_name ${target}`);
+        continue;
+      }
+      if (/^header_up\s+Host\s/i.test(trimmed)) hasHostHeader = true;
+      out.push(raw);
+    }
+    if (changedAny && !hasHostHeader) {
+      const index = out.findIndex((line) => line.trim().startsWith('reverse_proxy '));
+      if (index >= 0) out.splice(index + 1, 0, `${reverseIndent}header_up Host {host}`);
+    }
+    if (changedAny) return out;
+  }
+  // cdn.jsdelivr.net is SNI-reset on some networks; gcore.jsdelivr.net serves the same content
+  // and accepts Host: cdn.jsdelivr.net.
+  if (ruleId.toLowerCase().startsWith('jsdelivr_')) {
+    const out = [];
+    let hasTlsName = false;
+    for (const raw of lines) {
+      const trimmed = raw.trim();
+      const indent = indentOf(raw);
+      if (/^reverse_proxy\s/.test(trimmed)) {
+        out.push(`${indent}reverse_proxy https://gcore.jsdelivr.net${trimmed.endsWith('{') ? ' {' : ''}`);
+        continue;
+      }
+      if (/^tls_server_name\s/.test(trimmed)) {
+        out.push(`${indent}tls_server_name gcore.jsdelivr.net`);
+        hasTlsName = true;
+        continue;
+      }
+      out.push(raw);
+    }
+    if (!hasTlsName) {
+      const index = out.findIndex((line) => line.trim().startsWith('reverse_proxy '));
+      if (index >= 0) out.splice(index + 1, 0, '    tls_server_name gcore.jsdelivr.net');
+    }
+    return out;
+  }
+  // The old USTC ajax proxy is gone. S302's Google relays work with SNI translate.google.cn and
+  // the original Host header.
+  if (ruleId.toLowerCase() === 'googleapis_ajax') {
+    const out = [];
+    let hasTlsName = false;
+    for (const raw of lines) {
+      const trimmed = raw.trim();
+      const indent = indentOf(raw);
+      if (/^reverse_proxy\s/.test(trimmed)) {
+        out.push(
+          `${indent}reverse_proxy ${GOOGLE_AJAX_RELAYS.map((host) => `https://${host}`).join(' ')}${trimmed.endsWith('{') ? ' {' : ''}`,
+        );
+        continue;
+      }
+      if (/^header_up\s+Host\s/i.test(trimmed)) {
+        out.push(`${indent}header_up Host {host}`);
+        continue;
+      }
+      if (/^tls_server_name\s/.test(trimmed)) {
+        out.push(`${indent}tls_server_name translate.google.cn`);
+        hasTlsName = true;
+        continue;
+      }
+      out.push(raw);
+    }
+    if (!hasTlsName) {
+      const index = out.findIndex((line) => line.trim().startsWith('reverse_proxy '));
+      if (index >= 0) out.splice(index + 1, 0, '    tls_server_name translate.google.cn');
+    }
+    return out;
+  }
+  // Vercel's cname target is blocked on some networks; the main vercel.com edge serves
+  // vercel.app/vercel.com and Vercel-hosted custom domains by Host header.
+  if (text.includes('cname.vercel-dns.com')) {
+    return lines.map((raw) =>
+      raw
+        .replaceAll('https://cname.vercel-dns.com', 'https://vercel.com')
+        .replaceAll('tls_server_name cname.vercel-dns.com', 'tls_server_name vercel.com'),
+    );
+  }
+  // Steam Cloud's block lists raw Google IPs that are blocked on some ISPs; keep the working
+  // domain upstreams only.
+  if (ruleId.toLowerCase() === 'steam_cloud_google') {
+    return lines.map((raw) => {
+      if (!raw.trim().startsWith('reverse_proxy ')) return raw;
+      const indent = indentOf(raw);
+      const suffix = raw.trim().endsWith('{') ? ' {' : '';
+      const tokens = raw
+        .trim()
+        .replace(/^reverse_proxy\s*/, '')
+        .replace(/\s*\{\s*$/, '')
+        .split(/\s+/)
+        .filter(Boolean);
+      const kept = tokens.filter((token) => {
+        if (!token.startsWith('http')) return true;
+        const host = token.replace(/^https?:\/\//, '').split('/')[0].split(':')[0];
+        return host !== 'chromedriver.storage.googleapis.com' && !/^\d+\.\d+\.\d+\.\d+$/.test(host);
+      });
+      return `${indent}reverse_proxy ${kept.join(' ')}${suffix}`;
+    });
+  }
+  return lines;
+}
+
+function fixCaddy(text, ruleId) {
+  const lines = text.split('\n');
+  const out = [];
+  let index = 0;
+  while (index < lines.length) {
+    const line = lines[index];
+    const trimmed = line.trim();
+    if (trimmed.startsWith('http') && trimmed.endsWith('{')) {
+      let depth = 0;
+      const block = [];
+      for (; index < lines.length; index += 1) {
+        block.push(lines[index]);
+        depth += (lines[index].match(/\{/g) || []).length - (lines[index].match(/\}/g) || []).length;
+        if (depth <= 0) {
+          index += 1;
+          break;
+        }
+      }
+      out.push(...fixBlock(block, ruleId));
+      continue;
+    }
+    out.push(line);
+    index += 1;
+  }
+  return out.join('\n');
+}
+
+function applyRuleFixups(sections) {
+  for (const section of sections) {
+    if (!section.caddy) continue;
+    const fixed = fixCaddy(section.caddy, section.name);
+    if (fixed !== section.caddy) {
+      setCaddy(section, fixed);
+      console.log(`fixup: ${section.name} upstreams repaired`);
+    }
+  }
 }
 
 function analyzePlain(sections) {
@@ -281,6 +515,8 @@ async function main() {
   const officialSections = plaintextSections(officialRaw);
   const overlayRaw = parseSections(fs.readFileSync(OVERLAY_PATH, 'utf8'));
   const overlaySections = plaintextSections(overlayRaw);
+  applyRuleFixups(officialSections);
+  applyRuleFixups(overlaySections);
   const official = analyzePlain(officialSections);
   const overlay = analyzePlain(overlaySections);
   if (official.rules.length < 40) fail(`suspiciously few official rules: ${official.rules.length}`);
@@ -323,6 +559,7 @@ async function main() {
   }
 
   const enabled = unique([...enabledOfficial, ...overlayIds]);
+  const defaultEnabled = enabled.filter((id) => !Object.hasOwn(DEFAULT_OFF_RULES, id.toLowerCase()));
   const rulesIni = buildPlainIni(officialSections, overlaySections, version, enabled);
   const rulesBytes = Buffer.from(rulesIni, 'utf8');
   const rulesSha = sha256(rulesBytes);
@@ -365,6 +602,8 @@ async function main() {
     officialRuleCount: official.rules.length,
     overlayRuleCount: overlay.rules.length,
     enabled,
+    defaultEnabled,
+    alternatives: DEFAULT_OFF_RULES,
     ini: rulesIni,
   };
   const snapshotBytes = Buffer.from(JSON.stringify(snapshot, null, 2) + '\n');

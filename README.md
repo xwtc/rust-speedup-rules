@@ -37,6 +37,33 @@ repository; this repository only contains rule data and the build script).
 - Rule data comes from S302's official source; keep the upstream version/source metadata for
   attribution. No S302 binaries or closed-source components are stored here.
 
+## 云端修正与默认选择
+
+官方规则里有几类会直接导致“勾了规则但打不开”的上游问题，构建脚本会在生成明文
+`rules.ini` 前统一修正（只改上游，不改域名、Host、路径和 matcher）：
+
+- **Steam CDN 上游**：S302 用 `dynamic a <steam-cdn>` 指定 4 个 Akamai CNAME，并要求用
+  Akamai 边缘 IP + 前沿域名 SNI。部分网络下这些 CNAME 的 IP 全超时；脚本改用 S302 默认的
+  `img-s-msn-com.akamaized.net` 前沿（`Host` 仍为原始 Steam 域名），Steam 商店/社区/API/
+  聊天/更新/图片修复/创意工坊大图随之恢复。
+- **Cloudflare/Fastly Steam CDN 与 Spotify `scdn.co`**：这些主机可直连，保留自身 SNI
+  （`cdn.cloudflare.steamstatic.com` / `cdn.fastly.steamstatic.com` / `i.scdn.co`），
+  不再误走 Akamai 前沿。
+- **jsDelivr**：`cdn.jsdelivr.net` 在部分网络被 SNI 重置，上游改用 `gcore.jsdelivr.net`
+  （`Host` 仍为 `cdn.jsdelivr.net`）。
+- **Google Ajax**：原 `ajax.proxy.ustclug.org` 已失效，改用 S302 的 `gt01…gt10.steam302.xyz`
+  中继，SNI 为 `translate.google.cn`。
+- **Vercel**：`cname.vercel-dns.com` 不可达时改用 `vercel.com` 前沿，按 `Host` 转发。
+- **Steam Cloud**：移除被部分运营商屏蔽的裸 Google IP，只保留可用的 Google Storage 域名上游。
+- **Minecraft**：`www/help/account` 的 Steam CDN 上游同样改走 Akamai 前沿（`account.mojang.com`
+  已验证；`www/help.minecraft.net` 在部分网络仍可能超时）。
+
+快照额外包含 `defaultEnabled`（62 条）和 `alternatives`（9 组重复/备选规则）。S302 默认不勾选
+这些重复项：`Steam_store_unlock`、`Steam_community_unlock`、`Steam_API_unlock`、
+`steamchat_unlock`、`Steam_broadcast_redir_unlock`、`discord_2`、`modio`、`jsdelivr_fastly`、
+`nexusmods_ech`；应用仍会在列表中显示它们（带“备选”标记），可按需单独启用。`warning` 字段
+（`minecraft`、`workshop_fix`、`cloudflare.challenges`）随快照原样发布，应用悬停显示。
+
 ## Pull URLs (used by the app, in order)
 
 1. `https://api.github.com/repos/xwtc/rust-speedup-rules/contents/` (`Accept: application/vnd.github.raw`)
