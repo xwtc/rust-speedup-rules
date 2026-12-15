@@ -57,6 +57,10 @@ repository; this repository only contains rule data and the build script).
 - **Steam Cloud**：移除被部分运营商屏蔽的裸 Google IP，只保留可用的 Google Storage 域名上游。
 - **Minecraft**：`www/help/account` 的 Steam CDN 上游同样改走 Akamai 前沿（`account.mojang.com`
   已验证；`www/help.minecraft.net` 在部分网络仍可能超时）。
+- **GitHub**：别名块的 SNI 从字面量 `Github` 改为 `{host}`，修复 `support.github.com`
+  因 SNI 不匹配导致的失败；其余 GitHub 块同样以原始 Host 作为 SNI。
+- **`127.0.0.1:{f_listen_port}` 占位符**：`battlemetrics`、`civitai_download`（b2）等
+  规则里的“回退直连”上游不是真实本地地址，改为该块首个域名的直连上游。
 
 快照额外包含 `defaultEnabled`（62 条）和 `alternatives`（9 组重复/备选规则）。S302 默认不勾选
 这些重复项：`Steam_store_unlock`、`Steam_community_unlock`、`Steam_API_unlock`、

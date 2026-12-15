@@ -334,6 +334,24 @@ function fixBlock(block, ruleId) {
       return `${indent}reverse_proxy ${kept.join(' ')}${suffix}`;
     });
   }
+  // GitHub's alias blocks mostly tolerate SNI "Github", but support.github.com only answers
+  // when SNI is its own host; the original Host header is the safest SNI for every block.
+  if (ruleId.toLowerCase() === 'github') {
+    return lines.map((raw) =>
+      raw.replace(/tls_server_name\s+"?Github"?\s*$/, 'tls_server_name {host}'),
+    );
+  }
+  // S302's `127.0.0.1:{f_listen_port}` placeholder means "fall back to this rule's direct
+  // origin", not a real local upstream. Use the block's first host instead.
+  if (text.includes('127.0.0.1:{f_listen_port}')) {
+    const match = lines[0].match(/https?:\/\/([^\s:{]+)/);
+    if (match) {
+      const direct = match[1].replace(/^\*\./, '');
+      return lines.map((raw) =>
+        raw.replaceAll('https://127.0.0.1:{f_listen_port}', `https://${direct}`),
+      );
+    }
+  }
   return lines;
 }
 
