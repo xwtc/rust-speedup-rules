@@ -38,6 +38,36 @@ const STEAM_CDN_UPSTREAMS = [
   'steamcommunity-a.akamaihd.net.edgesuite.net',
 ];
 const GOOGLE_AJAX_RELAYS = Array.from({ length: 10 }, (_, i) => `gt${String(i + 1).padStart(2, '0')}.steam302.xyz`);
+// CloudFront edge IP used for Twitch hosts that are reset when dialed with their real SNI.
+// An IP upstream makes Caddy (Go) and the app's rustls client send no SNI, so CloudFront falls
+// back to its default *.cloudfront.net leaf and routes the request by the original Host header.
+const TWITCH_CLOUDFRONT_EDGE = '3.167.200.113';
+// Akamai edge pools that answered Minecraft's www/help/account hosts directly. S302 points all
+// three hosts at the shared img-s-msn-com.akamaized.net front, which now times out for help.
+const MINECRAFT_AKAMAI_POOLS = {
+  'www.minecraft.net': [
+    '23.212.62.72',
+    '23.212.62.94',
+    '23.200.143.4',
+    '23.214.168.115',
+    '23.56.227.72',
+    '23.206.203.50',
+  ],
+  'help.minecraft.net': [
+    '23.61.246.223',
+    '23.61.246.209',
+    '23.48.149.11',
+    '23.48.149.30',
+    '23.219.78.198',
+  ],
+  // 23.60.96.83 times out its TLS handshake and 23.204.80.11 needs 5s+ TLS, which stalls the
+  // proxy; keep the two responsive edges.
+  'account.mojang.com': ['23.214.95.211', '23.214.168.118'],
+};
+// skyapi.onedrive.live.com only answers when SNI is the Microsoft AFD front name; all 22 edge IPs
+// S302 ships time out on this network.
+const ONEDRIVE_SKYAPI_UPSTREAMS = ['https://150.171.22.11', 'https://13.107.139.11', 'https://13.107.42.13'];
+const ONEDRIVE_SKYAPI_SNI = 'common-afd.fe.1drv.com';
 // S302 alias/relay hosts observed to be NXDOMAIN or permanently unreachable. Dropping them from
 // multi-upstream blocks avoids burning the lb_try budget on dead candidates; blocks that would
 // become empty are left untouched.
@@ -45,11 +75,15 @@ const DEAD_UPSTREAMS = new Set([
   '1.ghedu.steam302.xyz',
   '2.ghedu.steam302.xyz',
   '1.ghcontent.steam302.xyz',
+  '2.ghcontent.steam302.xyz',
   '3.ghcontent.steam302.xyz',
   '3.ghcodel.steam302.xyz',
+  '1.ghsp.steam302.xyz',
   'ashelpttv.steam302.xyz',
   'dlds2.steam302.xyz',
   'dldsn3.steam302.xyz',
+  'gt01.steam302.xyz',
+  'gt02.steam302.xyz',
   'gt03.steam302.xyz',
   'gt04.steam302.xyz',
   'gt05.steam302.xyz',
@@ -230,6 +264,63 @@ function appendUpstream(lines, url) {
   });
 }
 
+// Drop an upstream SNI override so the TLS server name falls back to the upstream host. With an
+// IP upstream that means no SNI is sent at all.
+function dropTlsServerName(lines) {
+  return lines.filter((line) => !/^\s*tls_server_name\s/.test(line));
+}
+
+// Keep the inbound host as the upstream Host header (needed when the upstream is a front/edge
+// that selects the backend by Host). Existing `header_up Host ...` lines are left untouched.
+function ensureHostHeader(lines) {
+  if (lines.some((line) => /^\s*header_up\s+Host\s/i.test(line))) return lines;
+  const index = lines.findIndex((line) => /^\s*reverse_proxy\s/.test(line));
+  if (index < 0) return lines;
+  const out = lines.slice();
+  out.splice(index + 1, 0, `${indentOf(lines[index])}header_up Host {host}`);
+  return out;
+}
+
+// Replace every upstream URL on the block's reverse_proxy line, keeping any matcher/args.
+function setUpstreams(lines, urls) {
+  return lines.map((line) => {
+    if (!/^\s*reverse_proxy\s/.test(line)) return line;
+    const indent = indentOf(line);
+    const suffix = line.trim().endsWith('{') ? ' {' : '';
+    const tokens = line
+      .trim()
+      .replace(/^reverse_proxy\s*/, '')
+      .replace(/\s*\{\s*$/, '')
+      .split(/\s+/)
+      .filter(Boolean);
+    const kept = tokens.filter((token) => !token.startsWith('http'));
+    return `${indent}reverse_proxy ${[...kept, ...urls].join(' ')}${suffix}`;
+  });
+}
+
+// Set (or add) the upstream TLS server name; new lines go right after `tls` in the transport
+// block, or after reverse_proxy when the block has no transport section.
+function setTlsServerName(lines, name) {
+  let replaced = false;
+  const out = lines.map((raw) => {
+    if (!/^\s*tls_server_name\s/.test(raw)) return raw;
+    replaced = true;
+    return `${indentOf(raw)}tls_server_name ${name}`;
+  });
+  if (replaced) return out;
+  const tls = out.findIndex((line) => /^\s*tls\s*$/.test(line));
+  const index = tls >= 0 ? tls : out.findIndex((line) => /^\s*reverse_proxy\s/.test(line));
+  if (index < 0) return out;
+  out.splice(index + 1, 0, `${indentOf(out[index])}tls_server_name ${name}`);
+  return out;
+}
+
+// Dial one S302 relay under its own relay SNI: the relay certificate matches the relay name,
+// while the original Host header still selects the target site.
+function pinRelay(lines, relay) {
+  return enableInsecure(setTlsServerName(setUpstreams(lines, [`https://${relay}`]), relay));
+}
+
 function replaceUpstreams(lines, urls, replacement) {
   return lines.map((line) => {
     if (!/^\s*reverse_proxy\s/.test(line)) return line;
@@ -282,6 +373,48 @@ function pruneDeadUpstreams(lines) {
 function fixBlock(block, ruleId) {
   const text = block.join('\n');
   const lines = block.slice();
+  // S302 shares one Akamai/Steam front across www/help/account; help times out there. Split the
+  // block per host and dial each host's reachable Akamai edge IP pool. Run this before the generic
+  // Steam-front rewrite, which would otherwise turn the shared block into img-s-msn-*.akamaized.net.
+  if (ruleId.toLowerCase() === 'minecraft') {
+    const hosts = Object.keys(MINECRAFT_AKAMAI_POOLS);
+    const shared = hosts.every((host) => lines[0].includes(`https://${host}:`));
+    const oldFront =
+      text.includes('img-s-msn-com.akamaized.net') ||
+      (text.includes('steamuserimages-a.akamaihd.net.edgesuite.net') &&
+        text.includes('{up_stream_domain}'));
+    if (shared && oldFront) {
+      const out = [];
+      for (const host of hosts) {
+        const ips = MINECRAFT_AKAMAI_POOLS[host];
+        out.push(
+          `https://${host}:{port} {`,
+          '    tls steamcommunity.crt steamcommunity.key',
+          `    reverse_proxy ${ips.map((ip) => `https://${ip}`).join(' ')} {`,
+          '    header_up Host {host}',
+          '    lb_policy random_choose 2',
+          '    lb_try_duration 8s',
+          '    lb_try_interval 100ms',
+          '    fail_duration 30s',
+          '    max_fails 2',
+          '    unhealthy_latency 3s',
+          '    unhealthy_status 5xx',
+          '    transport http {',
+          '    dial_timeout 2s',
+          '    tls_timeout 3s',
+          '    response_header_timeout 5s',
+          '    tls',
+          '    tls_insecure_skip_verify',
+          '    tls_server_name {host}',
+          '    }',
+          '    }',
+          '}',
+          '',
+        );
+      }
+      return out;
+    }
+  }
   const hasSteamCdn = STEAM_CDN_UPSTREAMS.some((host) => text.includes(`://${host}`));
   const steamFront =
     hasSteamCdn &&
@@ -348,8 +481,8 @@ function fixBlock(block, ruleId) {
     }
     if (changedAny) return out;
   }
-  // cdn.jsdelivr.net is SNI-reset on some networks; gcore.jsdelivr.net serves the same content
-  // and accepts Host: cdn.jsdelivr.net.
+  // gcore.jsdelivr.net now resolves to Cloudflare (blocked on this network); fastly.jsdelivr.net
+  // serves the same content and accepts Host: cdn.jsdelivr.net.
   if (ruleId.toLowerCase().startsWith('jsdelivr_')) {
     const out = [];
     let hasTlsName = false;
@@ -357,11 +490,11 @@ function fixBlock(block, ruleId) {
       const trimmed = raw.trim();
       const indent = indentOf(raw);
       if (/^reverse_proxy\s/.test(trimmed)) {
-        out.push(`${indent}reverse_proxy https://gcore.jsdelivr.net${trimmed.endsWith('{') ? ' {' : ''}`);
+        out.push(`${indent}reverse_proxy https://fastly.jsdelivr.net${trimmed.endsWith('{') ? ' {' : ''}`);
         continue;
       }
       if (/^tls_server_name\s/.test(trimmed)) {
-        out.push(`${indent}tls_server_name gcore.jsdelivr.net`);
+        out.push(`${indent}tls_server_name fastly.jsdelivr.net`);
         hasTlsName = true;
         continue;
       }
@@ -369,7 +502,7 @@ function fixBlock(block, ruleId) {
     }
     if (!hasTlsName) {
       const index = out.findIndex((line) => line.trim().startsWith('reverse_proxy '));
-      if (index >= 0) out.splice(index + 1, 0, '    tls_server_name gcore.jsdelivr.net');
+      if (index >= 0) out.splice(index + 1, 0, '    tls_server_name fastly.jsdelivr.net');
     }
     return out;
   }
@@ -434,12 +567,23 @@ function fixBlock(block, ruleId) {
       return `${indent}reverse_proxy ${kept.join(' ')}${suffix}`;
     });
   }
-  // GitHub's alias blocks mostly tolerate SNI "Github", but support.github.com only answers
-  // when SNI is its own host; the original Host header is the safest SNI for every block.
+  // GitHub's alias blocks mostly tolerate SNI "Github"; raw.* and support.* no longer answer the
+  // target SNI (reset/timeout) and only work when SNI is the S302 relay name itself.
   if (ruleId.toLowerCase() === 'github') {
-    return lines.map((raw) =>
+    const out = lines.map((raw) =>
       raw.replace(/tls_server_name\s+"?Github"?\s*$/, 'tls_server_name {host}'),
     );
+    if (
+      /^https:\/\/raw\.githubusercontent\.com:/m.test(text) &&
+      text.includes('2.ghcontent.steam302.xyz') &&
+      text.includes('4.ghcontent.steam302.xyz')
+    ) {
+      return pinRelay(out, '4.ghcontent.steam302.xyz');
+    }
+    if (/^https:\/\/support\.github\.com:/m.test(text) && text.includes('2.ghsp.steam302.xyz')) {
+      return pinRelay(out, '2.ghsp.steam302.xyz');
+    }
+    return out;
   }
   // S302's `127.0.0.1:{f_listen_port}` placeholder means "fall back to this rule's direct
   // origin", not a real local upstream. Use the block's first host instead.
@@ -509,6 +653,72 @@ function fixBlock(block, ruleId) {
           .replaceAll('https://ashelpttv.steam302.xyz', 'https://asttv.steam302.xyz')
           .replaceAll('ashelpttv.steam302.xyz', 'asttv.steam302.xyz'),
       );
+    }
+    // Twitch's CloudFront hosts are reset by their own SNI on this network, while CloudFront's
+    // default *.cloudfront.net edge still routes by Host when no SNI is sent. Pin the edge IP
+    // (IP upstream => no SNI) and keep the original Host header.
+    if (
+      /^https:\/\/pubsub-edge\.twitch\.tv:/m.test(text) &&
+      text.includes('https://890c88446f94f25bd32a3f1e0df6c120.steam302.xyz')
+    ) {
+      return ensureHostHeader(
+        replaceUpstreams(
+          dropTlsServerName(lines),
+          ['https://890c88446f94f25bd32a3f1e0df6c120.steam302.xyz'],
+          `https://${TWITCH_CLOUDFRONT_EDGE}`,
+        ),
+      );
+    }
+    if (
+      /^https:\/\/discuss\.dev\.twitch\.tv:/m.test(text) &&
+      text.includes('https://522c432cc10e237a02fa1d6481d7d247.steam302.xyz')
+    ) {
+      return ensureHostHeader(
+        replaceUpstreams(
+          dropTlsServerName(lines),
+          ['https://522c432cc10e237a02fa1d6481d7d247.steam302.xyz'],
+          `https://${TWITCH_CLOUDFRONT_EDGE}`,
+        ),
+      );
+    }
+    // irc-ws-r.chat.twitch.tv no longer has a public DNS target, but Twitch's IRC edge accepts
+    // the vhost on Host; irc-ws.chat.twitch.tv already uses the same websocket-9 edge.
+    if (
+      /^https:\/\/irc-ws-r\.chat\.twitch\.tv:/m.test(text) &&
+      text.includes('https://065f67277ae87878fffaa60519b3ee5c.steam302.xyz')
+    ) {
+      return dropTlsServerName(
+        replaceUpstreams(
+          lines,
+          ['https://065f67277ae87878fffaa60519b3ee5c.steam302.xyz'],
+          'https://websocket-9.us-west-2.prod.twitchircedge.twitch.a2z.com',
+        ),
+      );
+    }
+    // Deliberately not rewritten:
+    // - passport.twitch.tv: the real CloudFront distribution itself is broken worldwide. DoH gives
+    //   54.239.180.x, and both an empty-SNI Host dial and public check-host probes (HU/PT/AZ/CH)
+    //   get CloudFront 502 "wasn't able to resolve the origin domain name", so no upstream can
+    //   return a non-502.
+    // - id-cdn.twitch.tv: no public A record (DoH NODATA, check-host NXDOMAIN from HK/PL/RU/US) and
+    //   CloudFront answers 403 "Bad request" for the unconfigured host, so the host has no origin.
+  }
+  // skyapi.onedrive.live.com answers only when SNI is the Microsoft AFD front name; all 22 edge
+  // IPs S302 ships time out. 150.171.x/13.107.x + front SNI reach the edge (HTTP 400 on /).
+  if (rule === 'onedrive') {
+    if (
+      /^https:\/\/skyapi\.onedrive\.live\.com:/m.test(text) &&
+      text.includes('https://131.253.14.227')
+    ) {
+      const out = setTlsServerName(
+        setUpstreams(lines, ONEDRIVE_SKYAPI_UPSTREAMS),
+        ONEDRIVE_SKYAPI_SNI,
+      ).map((raw) =>
+        /^\s*lb_policy\s+random_choose\s+\d+/.test(raw)
+          ? `${indentOf(raw)}lb_policy random_choose 2`
+          : raw,
+      );
+      return enableInsecure(out);
     }
   }
   // parsec combines a websocket-scoped reverse_proxy with a default one; our route table keeps

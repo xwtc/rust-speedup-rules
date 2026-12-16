@@ -49,29 +49,43 @@ repository; this repository only contains rule data and the build script).
 - **Cloudflare/Fastly Steam CDN 与 Spotify `scdn.co`**：这些主机可直连，保留自身 SNI
   （`cdn.cloudflare.steamstatic.com` / `cdn.fastly.steamstatic.com` / `i.scdn.co`），
   不再误走 Akamai 前沿。
-- **jsDelivr**：`cdn.jsdelivr.net` 在部分网络被 SNI 重置，上游改用 `gcore.jsdelivr.net`
-  （`Host` 仍为 `cdn.jsdelivr.net`）。
-- **Google Ajax**：原 `ajax.proxy.ustclug.org` 已失效，改用 S302 的 `gt01…gt10.steam302.xyz`
-  中继，SNI 为 `translate.google.cn`。
+- **jsDelivr**：`cdn.jsdelivr.net` 在部分网络被 SNI 重置；`gcore.jsdelivr.net` 现落在
+  Cloudflare（本网络不可达），两个 jsDelivr 块改用 `fastly.jsdelivr.net` 上游（SNI
+  `fastly.jsdelivr.net`，`Host` 仍为 `cdn.jsdelivr.net`）。
+- **Google Ajax / Chrome 翻译**：原 `ajax.proxy.ustclug.org` 已失效，改用 S302 的
+  `gt01…gt10.steam302.xyz` 中继，SNI 为 `translate.google.cn`；实测 `gt01`/`gt02` 持续超时，
+  已加入死上游裁剪，最终只保留可用的 `gt06`/`gt07`/`gt10`。
 - **Vercel**：`cname.vercel-dns.com` 不可达时改用 `vercel.com` 前沿，按 `Host` 转发。
 - **Steam Cloud**：移除被部分运营商屏蔽的裸 Google IP，只保留可用的 Google Storage 域名上游。
-- **Minecraft**：`www/help/account` 的 Steam CDN 上游同样改走 Akamai 前沿（`account.mojang.com`
-  已验证；`www/help.minecraft.net` 在部分网络仍可能超时）。
-- **GitHub**：别名块的 SNI 从字面量 `Github` 改为 `{host}`，修复 `support.github.com`
-  因 SNI 不匹配导致的失败；其余 GitHub 块同样以原始 Host 作为 SNI。
+- **Minecraft**：`www.minecraft.net`、`help.minecraft.net`、`account.mojang.com` 拆成三个独立块，
+  上游从 Akamai 前沿改为实测可用的 Akamai 边缘 IP 池（www 6 个、help 5 个、account 2 个），
+  `Host`/SNI 为该块域名并跳过证书校验；`launcher.mojang.com`、Realms、通配域名块保持原样。
+- **GitHub**：通用块 SNI 从字面量 `Github` 改为 `{host}`；`raw.githubusercontent.com` 等 raw
+  块改用单上游 `4.ghcontent.steam302.xyz` 并以中继名作 SNI（目标 SNI 会被 RST/超时）；
+  `support.github.com` 改用单上游 `2.ghsp.steam302.xyz` + 中继 SNI（较慢且有抖动，但可返回
+  302）；`2.ghcontent`/`1.ghsp` 已列为死上游。
 - **`127.0.0.1:{f_listen_port}` 占位符**：`battlemetrics`、`civitai_download`（b2）等
   规则里的“回退直连”上游不是真实本地地址，改为该块首个域名的直连上游。
 - **Twitch**：`id.twitch.tv` 改走 `twitch.map.fastly.net` 前沿（SNI 为该前沿域名、跳过证书
   校验）；`usher.ttvnw.net` 改直连；`extensions-discovery-images.twitch.tv` 改走其 CloudFront
-  分发域名；`assets.help.twitch.tv` 改用可用的 `asttv.steam302.xyz`。`passport`/`pubsub-edge`/
-  `irc-ws-r`/`id-cdn`/`discuss.dev` 仍是已失效的 S302 中继，直连不可达，暂无可用替代。
+  分发域名；`assets.help.twitch.tv` 改用可用的 `asttv.steam302.xyz`。`pubsub-edge.twitch.tv`
+  与 `discuss.dev.twitch.tv` 改用 CloudFront 边缘 IP `3.167.200.113`（不发送 SNI，按 `Host`
+  路由；GET / 分别返回 400 / 301，与真实服务一致）；`irc-ws-r.chat.twitch.tv` 改走
+  `websocket-9.us-west-2.prod.twitchircedge.twitch.a2z.com`（WebSocket 101）。`passport.twitch.tv`
+  真实 CloudFront 分发全球返回 502（源站域名解析失败）且 Fastly 前沿 421；`id-cdn.twitch.tv`
+  已无公网 DNS 且 CloudFront 对该 Host 返回 403，两者保留原块并视为下线。
 - **HuggingFace**：`status`（BetterUptime）与 `home`（Okta）上游证书与 SNI 不匹配，启用
   `tls_insecure_skip_verify`；`hf.co` 块追加直连 `https://hf.co`（通配子域仍保留 CloudFront）。
 - **Yandex Disk API**：`api.disk.yandex.net` 证书主机名不匹配，启用 `tls_insecure_skip_verify`。
+- **OneDrive `skyapi.onedrive.live.com`**：原 22 个微软边缘 IP 全部超时；改用
+  `150.171.22.11`/`13.107.139.11`/`13.107.42.13`，SNI 改为前沿名
+  `common-afd.fe.1drv.com`（目标 SNI 被 RST），`Host` 仍为 `skyapi.onedrive.live.com`；根路径与
+  `/v1.0/me` 返回微软边缘 400，登录/业务 API 路径仍待真实业务验证。
 - **Parsec**：去掉 `reverse_proxy @websockets` 的 matcher（与默认反代同一上游池），修复普通
   HTTP 请求被“no matcher matched”拒绝的问题。
 - **失效上游裁剪**：构建时从多上游块中剔除已确认 NXDOMAIN/不可达的别名（`1/2.ghedu`、
-  `1/3.ghcontent`、`3.ghcodel`、`gt03/04/05/08/09`、`gs08/09`、`dlds2`、`dldsn3` 等），
+  `1/2/3.ghcontent`、`1.ghsp`、`3.ghcodel`、`gt01/02/03/04/05/08/09`、`gs08/09`、`dlds2`、
+  `dldsn3` 等），
   避免重试预算耗在死节点上；若剔除后为空则保留原列表。
 
 快照额外包含 `defaultEnabled`（62 条）和 `alternatives`（9 组重复/备选规则）。S302 默认不勾选
@@ -83,14 +97,16 @@ repository; this repository only contains rule data and the build script).
 ## Pull URLs (used by the app, in order)
 
 1. `https://api.github.com/repos/xwtc/rust-speedup-rules/contents/` (`Accept: application/vnd.github.raw`)
-2. `https://gcore.jsdelivr.net/gh/xwtc/rust-speedup-rules@main/`
-3. `https://testingcf.jsdelivr.net/gh/xwtc/rust-speedup-rules@main/`
-4. `https://cdn.jsdelivr.net/gh/xwtc/rust-speedup-rules@main/`
-5. `https://raw.githubusercontent.com/xwtc/rust-speedup-rules/main/`
+2. `https://fastly.jsdelivr.net/gh/xwtc/rust-speedup-rules@main/`
+3. `https://gcore.jsdelivr.net/gh/xwtc/rust-speedup-rules@main/`
+4. `https://testingcf.jsdelivr.net/gh/xwtc/rust-speedup-rules@main/`
+5. `https://cdn.jsdelivr.net/gh/xwtc/rust-speedup-rules@main/`
+6. `https://raw.githubusercontent.com/xwtc/rust-speedup-rules/main/`
 
 GitHub API raw is fastest and works both directly and through the local proxy when the github rule
 is enabled (the app trusts the local CA for update requests). jsDelivr edges are fallbacks; some
-networks block them. API anonymous rate limit is 60/hour, enough for one check per service start.
+networks block Cloudflare-fronted edges (`gcore`/`testingcf`/`cdn`), so `fastly.jsdelivr.net` is
+tried first among them. API anonymous rate limit is 60/hour, enough for one check per service start.
 Snapshot paths in the payload are relative to these bases. No extra configuration is needed from
 the user; the app tries them in order and verifies the Ed25519 signature, payload hash and rules SHA
 before staging anything.
@@ -104,25 +120,36 @@ RULES_SIGNING_KEY_FILE=/path/to/ed25519-private.pem node scripts/build.mjs
 
 ## Maintenance / handover（2026-12-16）
 
-- **当前快照**：`snapshots/snapshot-1797058389-f45738b2.json`（`rulesSha256=41dc1e5a…`，71 启用 /
-  62 默认 / 9 备选 / 207 路由块 / 669 host / 478 upstreams / 0 skipped）。主仓
-  `testdata/snapshot-reference.json` 与 `dist/snapshot-real.json` 已同步；主仓 CI 的计数（478）
+- **当前快照**：`snapshots/snapshot-1797058389-f45738b2.json`（187,428B，原 186,741B，
+  `sha256=bf4122cbe218a8058fb6701cb2c9e2c17d6a348ec779dbec67d60233df1b85b1`；
+  `rulesSha256=6b7a803b4abbc9877aa8b5397ad6c174d9275a9a0922e7f906e79f92f233e47e`，`rules.ini`
+  173,913B；71 启用 / 62 默认 / 9 备选 /
+  **209 路由块**（minecraft 1→3 块）/ 669 host（606 唯一）/ **463 upstreams** / 0 skipped）。
+  主仓 `testdata/snapshot-reference.json` 与 `dist/snapshot-real.json` 已同步；主仓 CI 的计数
   与 fixture 是独立的，规则仓发布新快照后需要同步更新主仓。
 - **构建脚本注意**：`scripts/build.mjs` 的 `fixCaddy` 解析块边界时必须忽略 `#` 注释里的
   `{`/`}`（历史上 `assets.twitch` 注释掉的 `reverse_proxy {` 导致后续块被吞）；`DEAD_UPSTREAMS`
   只裁剪多上游块里的已知失效别名，不会清空块。改 fixup 时先确认目标块 host/上游/SNI，不要
   误改已正常的 Twitch `id`/`usher`/`extensions-discovery-images`/`assets.help` 块。
-- **已知仍不可用（无可用上游）**：Twitch `passport`、`pubsub-edge`、`irc-ws-r`、`id-cdn`、
-  `discuss.dev`（原 S302 中继死/NXDOMAIN/超时，直连超时）；`www/help.minecraft.net`；
-  OneDrive `skyapi`；`battlemetrics.com`、`b2.civitai.com`。Cloudflare 前沿池、GitHub
-  `raw`/`support`、translate-pa/gcore/gt 中继受网络影响偶发失败。`csgo_demo_redir` 只匹配
-  `/730/...`，根路径 502 属预期；`parsec` 的去 `@websockets` matcher 是主仓解析器
-  “一块一 action”限制下的规避。
-- **定时任务核查**：workflow `Update 302 rules`（`.github/workflows/rules.yml`）state=active，
-  cron `30 2 * * *`（02:30 UTC）+ `workflow_dispatch`；截至 2026-12-16 只观察到 3 次手动
-  dispatch（`49613476685`、`49520209913`、`49486430048`），未观察到 `schedule` 触发，需要确认
-  GitHub Actions 计划任务是否被延迟/禁用，必要时手动 dispatch。签名密钥在 GitHub secret
-  `RULES_SIGNING_KEY`，本地重建用 `RULES_SIGNING_KEY_FILE` 指向离线密钥（不要把私钥提交到仓库）。
-- **下一步**：优先核查定时 workflow；继续寻找 Twitch 5 个域名的替代上游；稳定网络下复测
-  Cloudflare/GitHub/translate。主仓（私有）的完整任务清单、验收与坑见 `MAINTENANCE.md`
-  （随主仓交接）。
+- **已知仍不可用（无可用上游）**：Twitch `passport`（CloudFront 源站 502，全球复现）、
+  `id-cdn`（无公网 DNS，CloudFront 403，已下线）；`battlemetrics.com`、`b2.civitai.com` 及
+  `civitai`/`fandom`/`hsguru`/`itch.io`/`mod.io` 等 Cloudflare 站点（本网络 Cloudflare 整体
+  阻断，待网络恢复后复测直连或真实 CF IP）；Cloudflare 前沿池（parsec/nexusmods/deepl/
+  steamgriddb，真实 IP 全超时）；`support.github.com` 中继慢且抖（偶发 502）；`translate.google.com`
+  经代理偶发 400；OneDrive `skyapi` 仅验证到微软边缘 400，业务路径未验。`gt01`/`gt02` 与
+  `2.ghcontent`/`1.ghsp` 已作为死节点裁剪。`csgo_demo_redir` 只匹配 `/730/...`，根路径 502
+  属预期；`parsec` 的去 `@websockets` matcher 是主仓解析器“一块一 action”限制下的规避。
+- **定时任务核查（2026-12-16 12:16 UTC）**：workflow `Update 302 rules`
+  （`.github/workflows/rules.yml`）state=active，cron `30 2 * * *`（02:30 UTC）+
+  `workflow_dispatch`；仓库非 fork、非 archived、公开、default branch 为 `main`、Actions 权限与
+  secret 正常，workflow 自创建起未改动。截至 12:16 UTC 仍只有 3 次手动 dispatch
+  （`49613476685`、`49520209913`、`49486430048`，均为 no-op）与 **0 次 `schedule` 触发**；
+  12-16 02:30 UTC 是首个有资格槽位。结论：配置/权限无异常，最可能是 GitHub 调度器延迟/丢弃
+  （12 月公开仓同类案例延迟 7–17h），不能判定 schedule 失效；需观察 12-17、12-18 的 02:30 UTC
+  槽位。若连续 2–3 个槽仍无运行，再考虑外部定时器调 `workflow_dispatch` 或重注册。
+  签名密钥在 GitHub secret `RULES_SIGNING_KEY`，本地重建用 `RULES_SIGNING_KEY_FILE` 指向
+  离线密钥（不要把私钥提交到仓库）。
+- **下一步**：观察下一个 02:30 UTC 槽位；若 schedule 仍不触发，增加外部定时 dispatch 兜底；
+  网络稳定时复测 Cloudflare 系站点、`support.github.com` 中继、`skyapi` 业务路径与
+  `discuss.dev.twitch.com`（301 目标，当前不在规则域名列表）。主仓（私有）的完整任务清单、
+  验收与坑见 `MAINTENANCE.md`（随主仓交接）。
