@@ -101,3 +101,28 @@ before staging anything.
 RULES_SIGNING_KEY_FILE=/path/to/ed25519-private.pem node scripts/build.mjs
 # or in GitHub: Actions → Update 302 rules → Run workflow
 ```
+
+## Maintenance / handover（2026-12-16）
+
+- **当前快照**：`snapshots/snapshot-1797058389-f45738b2.json`（`rulesSha256=41dc1e5a…`，71 启用 /
+  62 默认 / 9 备选 / 207 路由块 / 669 host / 478 upstreams / 0 skipped）。主仓
+  `testdata/snapshot-reference.json` 与 `dist/snapshot-real.json` 已同步；主仓 CI 的计数（478）
+  与 fixture 是独立的，规则仓发布新快照后需要同步更新主仓。
+- **构建脚本注意**：`scripts/build.mjs` 的 `fixCaddy` 解析块边界时必须忽略 `#` 注释里的
+  `{`/`}`（历史上 `assets.twitch` 注释掉的 `reverse_proxy {` 导致后续块被吞）；`DEAD_UPSTREAMS`
+  只裁剪多上游块里的已知失效别名，不会清空块。改 fixup 时先确认目标块 host/上游/SNI，不要
+  误改已正常的 Twitch `id`/`usher`/`extensions-discovery-images`/`assets.help` 块。
+- **已知仍不可用（无可用上游）**：Twitch `passport`、`pubsub-edge`、`irc-ws-r`、`id-cdn`、
+  `discuss.dev`（原 S302 中继死/NXDOMAIN/超时，直连超时）；`www/help.minecraft.net`；
+  OneDrive `skyapi`；`battlemetrics.com`、`b2.civitai.com`。Cloudflare 前沿池、GitHub
+  `raw`/`support`、translate-pa/gcore/gt 中继受网络影响偶发失败。`csgo_demo_redir` 只匹配
+  `/730/...`，根路径 502 属预期；`parsec` 的去 `@websockets` matcher 是主仓解析器
+  “一块一 action”限制下的规避。
+- **定时任务核查**：workflow `Update 302 rules`（`.github/workflows/rules.yml`）state=active，
+  cron `30 2 * * *`（02:30 UTC）+ `workflow_dispatch`；截至 2026-12-16 只观察到 3 次手动
+  dispatch（`49613476685`、`49520209913`、`49486430048`），未观察到 `schedule` 触发，需要确认
+  GitHub Actions 计划任务是否被延迟/禁用，必要时手动 dispatch。签名密钥在 GitHub secret
+  `RULES_SIGNING_KEY`，本地重建用 `RULES_SIGNING_KEY_FILE` 指向离线密钥（不要把私钥提交到仓库）。
+- **下一步**：优先核查定时 workflow；继续寻找 Twitch 5 个域名的替代上游；稳定网络下复测
+  Cloudflare/GitHub/translate。主仓（私有）的完整任务清单、验收与坑见 `MAINTENANCE.md`
+  （随主仓交接）。
