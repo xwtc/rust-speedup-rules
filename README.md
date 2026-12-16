@@ -62,8 +62,9 @@ repository; this repository only contains rule data and the build script).
   `Host`/SNI 为该块域名并跳过证书校验；`launcher.mojang.com`、Realms、通配域名块保持原样。
 - **GitHub**：通用块 SNI 从字面量 `Github` 改为 `{host}`；`raw.githubusercontent.com` 等 raw
   块改用单上游 `4.ghcontent.steam302.xyz` 并以中继名作 SNI（目标 SNI 会被 RST/超时）；
-  `support.github.com` 改用单上游 `2.ghsp.steam302.xyz` + 中继 SNI（较慢且有抖动，但可返回
-  302）；`2.ghcontent`/`1.ghsp` 已列为死上游。
+  `support.github.com` 改用单上游 `4.ghcontent.steam302.xyz` + 中继 SNI（ghsp 中继需要各自
+  SNI 且慢/抖，实测 2.ghsp 已超时；ghcontent 中继 1.8–3.7s 返回 302）；`2.ghcontent`/`1.ghsp`
+  已列为死上游。
 - **`127.0.0.1:{f_listen_port}` 占位符**：`battlemetrics`、`civitai_download`（b2）等
   规则里的“回退直连”上游不是真实本地地址，改为该块首个域名的直连上游。
 - **Twitch**：`id.twitch.tv` 改走 `twitch.map.fastly.net` 前沿（SNI 为该前沿域名、跳过证书
@@ -120,11 +121,12 @@ RULES_SIGNING_KEY_FILE=/path/to/ed25519-private.pem node scripts/build.mjs
 
 ## Maintenance / handover（2026-12-16）
 
-- **当前快照**：`snapshots/snapshot-1797058389-f45738b2.json`（187,428B，原 186,741B，
-  `sha256=bf4122cbe218a8058fb6701cb2c9e2c17d6a348ec779dbec67d60233df1b85b1`；
-  `rulesSha256=6b7a803b4abbc9877aa8b5397ad6c174d9275a9a0922e7f906e79f92f233e47e`，`rules.ini`
-  173,913B；71 启用 / 62 默认 / 9 备选 /
-  **209 路由块**（minecraft 1→3 块）/ 669 host（606 唯一）/ **463 upstreams** / 0 skipped）。
+- **当前快照**：`snapshots/snapshot-1797058389-f45738b2.json`（187,438B，原 186,741B，
+  `sha256=6d22386cefa310eb6451636b50e56fc6589c88c5693ca6e4a193a40eb91ae1d0`；
+  `rulesSha256=a9a637e7d7c4fcf1b25678d255b4df45bf1008b886d5be562eb3fc2e2e380e1a`，`rules.ini`
+  173,923B；71 启用 / 62 默认 / 9 备选 /
+  **209 路由块**（minecraft 1→3 块）/ 669 host（606 唯一）/ **463 upstreams**（manifest 991）/
+  0 skipped）。
   主仓 `testdata/snapshot-reference.json` 与 `dist/snapshot-real.json` 已同步；主仓 CI 的计数
   与 fixture 是独立的，规则仓发布新快照后需要同步更新主仓。
 - **构建脚本注意**：`scripts/build.mjs` 的 `fixCaddy` 解析块边界时必须忽略 `#` 注释里的
@@ -135,7 +137,7 @@ RULES_SIGNING_KEY_FILE=/path/to/ed25519-private.pem node scripts/build.mjs
   `id-cdn`（无公网 DNS，CloudFront 403，已下线）；`battlemetrics.com`、`b2.civitai.com` 及
   `civitai`/`fandom`/`hsguru`/`itch.io`/`mod.io` 等 Cloudflare 站点（本网络 Cloudflare 整体
   阻断，待网络恢复后复测直连或真实 CF IP）；Cloudflare 前沿池（parsec/nexusmods/deepl/
-  steamgriddb，真实 IP 全超时）；`support.github.com` 中继慢且抖（偶发 502）；`translate.google.com`
+  steamgriddb，真实 IP 全超时）；`translate.google.com`
   经代理偶发 400；OneDrive `skyapi` 仅验证到微软边缘 400，业务路径未验。`gt01`/`gt02` 与
   `2.ghcontent`/`1.ghsp` 已作为死节点裁剪。`csgo_demo_redir` 只匹配 `/730/...`，根路径 502
   属预期；`parsec` 的去 `@websockets` matcher 是主仓解析器“一块一 action”限制下的规避。
@@ -152,6 +154,6 @@ RULES_SIGNING_KEY_FILE=/path/to/ed25519-private.pem node scripts/build.mjs
   签名密钥在 GitHub secret `RULES_SIGNING_KEY`，本地重建用 `RULES_SIGNING_KEY_FILE` 指向
   离线密钥（不要把私钥提交到仓库）。
 - **下一步**：继续观察后续 02:30 UTC 槽位确认延迟/稳定性（12-16 已触发一次，延迟 11h12m）；
-  网络稳定时复测 Cloudflare 系站点、`support.github.com` 中继、`skyapi` 业务路径与
+  网络稳定时复测 Cloudflare 系站点、Minecraft Akamai IP 池、`skyapi` 业务路径与
   `discuss.dev.twitch.com`（301 目标，当前不在规则域名列表）。主仓（私有）的完整任务清单、
   验收与坑见 `MAINTENANCE.md`（随主仓交接）。

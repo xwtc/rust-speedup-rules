@@ -580,8 +580,14 @@ function fixBlock(block, ruleId) {
     ) {
       return pinRelay(out, '4.ghcontent.steam302.xyz');
     }
-    if (/^https:\/\/support\.github\.com:/m.test(text) && text.includes('2.ghsp.steam302.xyz')) {
-      return pinRelay(out, '2.ghsp.steam302.xyz');
+    // support.github.com's ghsp relays are slow/flaky (each relay needs its own SNI); the
+    // ghcontent Fastly relay serves support.github.com quickly under its relay SNI and is the
+    // same upstream the raw block uses.
+    if (
+      /^https:\/\/support\.github\.com:/m.test(text) &&
+      (text.includes('2.ghsp.steam302.xyz') || text.includes('4.ghcontent.steam302.xyz'))
+    ) {
+      return pinRelay(out, '4.ghcontent.steam302.xyz');
     }
     return out;
   }
