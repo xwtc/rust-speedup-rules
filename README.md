@@ -139,17 +139,19 @@ RULES_SIGNING_KEY_FILE=/path/to/ed25519-private.pem node scripts/build.mjs
   经代理偶发 400；OneDrive `skyapi` 仅验证到微软边缘 400，业务路径未验。`gt01`/`gt02` 与
   `2.ghcontent`/`1.ghsp` 已作为死节点裁剪。`csgo_demo_redir` 只匹配 `/730/...`，根路径 502
   属预期；`parsec` 的去 `@websockets` matcher 是主仓解析器“一块一 action”限制下的规避。
-- **定时任务核查（2026-12-16 12:16 UTC）**：workflow `Update 302 rules`
+- **定时任务核查（2026-12-16）**：workflow `Update 302 rules`
   （`.github/workflows/rules.yml`）state=active，cron `30 2 * * *`（02:30 UTC）+
   `workflow_dispatch`；仓库非 fork、非 archived、公开、default branch 为 `main`、Actions 权限与
-  secret 正常，workflow 自创建起未改动。截至 12:16 UTC 仍只有 3 次手动 dispatch
-  （`49613476685`、`49520209913`、`49486430048`，均为 no-op）与 **0 次 `schedule` 触发**；
-  12-16 02:30 UTC 是首个有资格槽位。结论：配置/权限无异常，最可能是 GitHub 调度器延迟/丢弃
-  （12 月公开仓同类案例延迟 7–17h），不能判定 schedule 失效；需观察 12-17、12-18 的 02:30 UTC
-  槽位。若连续 2–3 个槽仍无运行，再考虑外部定时器调 `workflow_dispatch` 或重注册。
+  secret 正常，workflow 自创建起未改动。12-16 02:30 UTC 是首个有资格槽位；12:16 UTC 检查时仍
+  只有 3 次手动 dispatch（`49613476685`、`49520209913`、`49486430048`，均 no-op）与 0 次
+  `schedule`，判断为 GitHub 调度延迟/丢弃。**13:42 UTC 首次 `schedule` 实际触发**：run
+  `49810506672`（event=schedule，success 22s，head `98443ee`，日志 `No rule changes to publish.`）
+  ——即 02:30 UTC 槽延迟 **11h12m**，与 12 月公开仓 7–17h 延迟案例一致，验证 schedule 生效；
+  **无需外部 cron 兜底**，继续观察 12-17/12-18 槽位确认稳定性（如需更准时可再加外部
+  `workflow_dispatch` 定时器，非必需）。另有手动 dispatch `49807031529` success（no-op）。
   签名密钥在 GitHub secret `RULES_SIGNING_KEY`，本地重建用 `RULES_SIGNING_KEY_FILE` 指向
   离线密钥（不要把私钥提交到仓库）。
-- **下一步**：观察下一个 02:30 UTC 槽位；若 schedule 仍不触发，增加外部定时 dispatch 兜底；
+- **下一步**：继续观察后续 02:30 UTC 槽位确认延迟/稳定性（12-16 已触发一次，延迟 11h12m）；
   网络稳定时复测 Cloudflare 系站点、`support.github.com` 中继、`skyapi` 业务路径与
   `discuss.dev.twitch.com`（301 目标，当前不在规则域名列表）。主仓（私有）的完整任务清单、
   验收与坑见 `MAINTENANCE.md`（随主仓交接）。
