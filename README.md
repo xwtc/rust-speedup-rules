@@ -127,7 +127,7 @@ RULES_SIGNING_KEY_FILE=/path/to/ed25519-private.pem node scripts/build.mjs
   173,923B；71 启用 / 62 默认 / 9 备选 /
   **209 路由块**（minecraft 1→3 块）/ 669 host（606 唯一）/ **463 upstreams**（manifest 991）/
   0 skipped）。
-  主仓 `testdata/snapshot-reference.json` 与 `dist/snapshot-real.json` 已同步；主仓 CI 的计数
+  主仓 `fixtures/snapshot-reference.json` 与 `dist/snapshot-real.json` 已同步；主仓 CI 的计数
   与 fixture 是独立的，规则仓发布新快照后需要同步更新主仓。
 - **构建脚本注意**：`scripts/build.mjs` 的 `fixCaddy` 解析块边界时必须忽略 `#` 注释里的
   `{`/`}`（历史上 `assets.twitch` 注释掉的 `reverse_proxy {` 导致后续块被吞）；`DEAD_UPSTREAMS`
