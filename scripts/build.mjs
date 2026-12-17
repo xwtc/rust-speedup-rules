@@ -28,6 +28,41 @@ const RULES_FILE = path.join(ROOT, 'rules.ini');
 const XOR_KEY = Buffer.from('SteamCommunity 302\x124Vx', 'latin1');
 const MIN_APP_VERSION = '0.1.0';
 const RULES_SOURCE = 'xwtc/rust-speedup-rules';
+// Twitch live HLS segments moved to `<hash>.j.cloudfront.hls.ttvnw.net`. The edge the local
+// resolver returns is slow from this network, while the same CloudFront distribution is served
+// much faster by the Hong Kong CloudFront edges the CDN probe selects. Keep the inbound host as
+// SNI/Host and dial those fixed edges; the app's own CDN ranking only reorders A records of the
+// upstream name, so it cannot help a dynamic hash host.
+const TWITCH_HLS_HOST = '*.j.cloudfront.hls.ttvnw.net';
+const TWITCH_HLS_UPSTREAMS = [
+  '13.33.171.18',
+  '18.65.14.96',
+  '13.33.183.47',
+  '13.33.183.119',
+  '18.65.14.30',
+  '13.33.183.51',
+];
+const TWITCH_HLS_BLOCK = `https://${TWITCH_HLS_HOST}:{port} {
+tls steamcommunity.crt steamcommunity.key
+    import PNA_CORS
+    reverse_proxy ${TWITCH_HLS_UPSTREAMS.map((ip) => `https://${ip}`).join(' ')} {
+    header_up Host {host}
+    lb_policy random_choose 2
+    lb_try_duration 8s
+    lb_try_interval 100ms
+    fail_duration 30s
+    max_fails 2
+    transport http {
+    dial_timeout 2s
+    tls_timeout 3s
+    response_header_timeout 5s
+    tls
+    tls_insecure_skip_verify
+    tls_server_name {host}
+    }
+    }
+}
+`;
 // Akamai edge front used by S302 for Steam CDN / Steam-hosted pages. Hosts are still routed by
 // the original Host header; the TLS SNI is this front domain (S302's "上游域名(Steam相关)").
 const STEAM_FRONT = 'img-s-msn-com.akamaized.net';
@@ -225,6 +260,16 @@ function setCaddy(section, caddy) {
   for (const entry of section.entries) {
     if (entry[0] && entry[0].toLowerCase() === 'caddyfile') entry[1] = escaped;
   }
+}
+
+// Update or append a plain INI field while keeping both the parsed fields and rendered entries
+// in sync (Domain and quic live outside the Caddyfile body).
+function setField(section, key, value) {
+  const lower = key.toLowerCase();
+  section.fields[key] = value;
+  const entry = section.entries.find(([name]) => name && name.toLowerCase() === lower);
+  if (entry) entry[1] = value;
+  else section.entries.push([key, value]);
 }
 
 function indentOf(line) {
@@ -769,8 +814,26 @@ function fixCaddy(text, ruleId) {
 function applyRuleFixups(sections) {
   for (const section of sections) {
     if (!section.caddy) continue;
-    const fixed = fixCaddy(section.caddy, section.name);
-    if (fixed !== section.caddy) {
+    let fixed = fixCaddy(section.caddy, section.name);
+    let changed = fixed !== section.caddy;
+    if (section.name.toLowerCase() === 'twitch') {
+      if (!fixed.includes(`https://${TWITCH_HLS_HOST}:{port}`)) {
+        fixed = `${fixed.replace(/\s+$/, '')}\n\n${TWITCH_HLS_BLOCK}`;
+        changed = true;
+      }
+      const domain = (section.fields.Domain || '').trim();
+      if (!domain.split(/[,\s]+/).some((item) => item.toLowerCase() === TWITCH_HLS_HOST)) {
+        setField(section, 'Domain', domain ? `${domain},${TWITCH_HLS_HOST}` : TWITCH_HLS_HOST);
+        changed = true;
+      }
+      if ((section.fields.quic || '').trim() !== '0') {
+        // QUIC-first probes the first HTTPS upstream for up to 1.8s on bodyless GETs; HLS
+        // segments are exactly that shape, so keep Twitch on TCP (Fastly/CDN edges are fast).
+        setField(section, 'quic', '0');
+        changed = true;
+      }
+    }
+    if (changed) {
       setCaddy(section, fixed);
       console.log(`fixup: ${section.name} upstreams repaired`);
     }
