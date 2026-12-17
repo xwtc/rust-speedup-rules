@@ -5,6 +5,11 @@ on:
     # Daily at 02:30 UTC (10:30 Asia/Shanghai).
     - cron: '30 2 * * *'
   workflow_dispatch:
+    inputs:
+      force:
+        description: 'Force a rebuild even if the upstream S302 rules are unchanged (needed after changing overlay/ or scripts/build.mjs)'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -24,6 +29,10 @@ jobs:
       - name: Fetch, validate and sign snapshot
         env:
           RULES_SIGNING_KEY: ${{ secrets.RULES_SIGNING_KEY }}
+          # The schedule stays a no-op while the official S302 rules are unchanged; a manual
+          # dispatch can force a rebuild so overlay/build-script-only changes get signed and
+          # published without waiting for the next upstream release.
+          FORCE: ${{ github.event_name == 'workflow_dispatch' && inputs.force && '1' || '' }}
         run: node scripts/build.mjs
 
       - name: Commit new snapshot
