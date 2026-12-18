@@ -78,6 +78,16 @@ repository; this repository only contains rule data and the build script).
 - **HuggingFace**：`status`（BetterUptime）与 `home`（Okta）上游证书与 SNI 不匹配，启用
   `tls_insecure_skip_verify`；`hf.co` 块追加直连 `https://hf.co`（通配子域仍保留 CloudFront）。
 - **Yandex Disk API**：`api.disk.yandex.net` 证书主机名不匹配，启用 `tls_insecure_skip_verify`。
+
+## 构建审计、黄金断言与 GitHub SNI A/B
+
+`scripts/build.mjs` 在写文件前会做一轮规则审计；任一黄金断言失败会阻止发布（`rules.ini`、快照、`latest.json` 都不会写）：
+
+- **能力报告 / 指令校验**：统计并报告规则实际依赖的 app 能力——`PNA_CORS`、`header_down`、`health_uri`、`health_headers`、`dynamic a`、`cdn` 标签；不支持的指令或未知 CDN provider 报错，当前 app 仅消费 CloudFront/Fastly 的 IP 优选，Akamai/Cloudflare 标签仅作元数据并给出警告。
+- **黄金回归断言**：计数（当前 `75/1/71/991/988`）、Twitch 4 个 CloudFront 别名 + SNI + 聊天 a2z、Discord 50 hosts/gateway/`dcgg`/dlds/`health_uri /cdn-cgi/trace`/`health_status 4xx`、Nexus 4 个 CF CNAME、SOOP overlay 的 `x.sni.global.fastly.net`。
+- **CDN 标签约束**：Discord/Nexus 必须 Cloudflare；Twitch/SOOP 必须 Cloudfront+Fastly；`twitch.map.fastly.net`、`x.sni.global.fastly.net` 所在规则必须声明 Fastly（app 另会排除这两个 Fastly 前沿本身，避免它们被套进 Fastly 优选池）。
+- **GitHub SNI A/B**：默认 `{host}`；`GITHUB_SNI=Github` 可切回 S302 的 `tls_server_name "Github"` 做握手/延迟对照，未验证前不要改默认。
+- **本地校验**：`CHECK_ONLY=1 node scripts/build.mjs` 只审计现有 `rules.ini`，不抓取、不签名、不写文件；可用于提交前快速验证。
 - **OneDrive `skyapi.onedrive.live.com`**：原 22 个微软边缘 IP 全部超时；改用
   `150.171.22.11`/`13.107.139.11`/`13.107.42.13`，SNI 改为前沿名
   `common-afd.fe.1drv.com`（目标 SNI 被 RST），`Host` 仍为 `skyapi.onedrive.live.com`；根路径与
