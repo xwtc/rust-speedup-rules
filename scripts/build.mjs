@@ -13,6 +13,8 @@
 //   RULES_URL               override source URL (default: official S302_rules.ini)
 //   FORCE=1                 rebuild even when the upstream hash is unchanged
 //   DRY_RUN=1               validate and print, but do not write files
+//   CHECK_ONLY=1            run the rule audit against the existing rules.ini (no fetch/sign)
+//   GITHUB_SNI=Github       A/B switch: use SNI "Github" instead of {host} for GitHub blocks
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -28,6 +30,7 @@ const RULES_FILE = path.join(ROOT, 'rules.ini');
 const XOR_KEY = Buffer.from('SteamCommunity 302\x124Vx', 'latin1');
 const MIN_APP_VERSION = '0.1.0';
 const RULES_SOURCE = 'xwtc/rust-speedup-rules';
+const GITHUB_SNI = process.env.GITHUB_SNI === 'Github' ? 'Github' : '{host}';
 // Akamai edge front used by S302 for Steam CDN / Steam-hosted pages. Hosts are still routed by
 // the original Host header; the TLS SNI is this front domain (S302's "上游域名(Steam相关)").
 const STEAM_FRONT = 'img-s-msn-com.akamaized.net';
@@ -211,7 +214,10 @@ function plaintextSections(sections) {
         fields.Caddyfile = escaped;
       } else {
         entries.push([key, value]);
-        if (key) fields[key] = value;
+        if (key) {
+          fields[key] = value;
+          if (key.toLowerCase() === 'caddyfile' && !caddy) caddy = unescapeCaddy(value);
+        }
       }
     }
     return { name: section.name, entries, fields, caddy };
@@ -571,7 +577,7 @@ function fixBlock(block, ruleId) {
   // target SNI (reset/timeout) and only work when SNI is the S302 relay name itself.
   if (ruleId.toLowerCase() === 'github') {
     const out = lines.map((raw) =>
-      raw.replace(/tls_server_name\s+"?Github"?\s*$/, 'tls_server_name {host}'),
+      raw.replace(/tls_server_name\s+"?Github"?\s*$/, `tls_server_name ${GITHUB_SNI}`),
     );
     if (
       /^https:\/\/raw\.githubusercontent\.com:/m.test(text) &&
@@ -878,7 +884,202 @@ function hostsAndUpstreams(rules) {
   return { hosts: hosts.size, upstreams: upstreams.size };
 }
 
+// Updated with the published rule set. A change here is intentional: the golden checks are meant
+// to force a review when a daily S302 sync moves counts or the verified per-site fixes.
+const GOLDEN_COUNTS = { official: 75, overlay: 1, enabled: 71, hosts: 991, upstreams: 988 };
+const EXPECTED_CDN_TAGS = {
+  discord: ['Cloudflare'],
+  nexusmods: ['Cloudflare'],
+  twitch: ['Cloudfront', 'Fastly'],
+  sooplive: ['Cloudfront', 'Fastly'],
+};
+const CDN_APP_CONSUMED = new Set(['cloudfront', 'fastly']);
+const CDN_KNOWN = new Set(['akamai', 'cloudfront', 'fastly', 'cloudflare']);
+
+function cdnTagsByRule(rulesIni) {
+  const map = new Map();
+  for (const section of parseSections(rulesIni)) {
+    if (!('Caddyfile' in section.fields)) continue;
+    const tags = String(section.fields.cdn || '')
+      .split(',')
+      .map((tag) => tag.trim())
+      .filter(Boolean);
+    if (tags.length) map.set(section.name.toLowerCase(), tags);
+  }
+  return map;
+}
+
+// Rule-repo-side audit: reports which app capabilities the rules rely on, and enforces the
+// verified per-site fixes plus the rule-level CDN tag constraints. `CHECK_ONLY=1` runs this
+// against the checked-in rules.ini without fetching, signing or rewriting anything.
+function auditRuleSet(rulesIni, rules, counts) {
+  const errors = [];
+  const warnings = [];
+  const byId = new Map(rules.map((rule) => [rule.id.toLowerCase(), rule]));
+  const caddy = (id) => byId.get(id)?.caddy || '';
+  const expect = (condition, message) => {
+    if (!condition) errors.push(message);
+  };
+
+  // ---- capability report ----
+  const sections = parseSections(rulesIni);
+  const caddyText = sections
+    .filter((section) => 'Caddyfile' in section.fields)
+    .map((section) => unescapeCaddy(section.fields.Caddyfile))
+    .join('\n');
+  const count = (pattern) => (caddyText.match(pattern) || []).length;
+  const capabilities = {
+    PNA_CORS: count(/import\s+PNA_CORS/g),
+    header_down: count(/^\s*header_down\b/gm),
+    health_uri: count(/^\s*health_uri\b/gm),
+    health_headers: count(/^\s*health_headers\b/gm),
+    dynamic_a: count(/^\s*dynamic\s+a\b/gm),
+    cdn_tags: sections.filter((section) => 'Caddyfile' in section.fields && section.fields.cdn).length,
+    github_sni: GITHUB_SNI,
+  };
+  if (/Full-Upstream|http\.reverse_proxy\.active\.target_upstream/.test(caddyText)) {
+    warnings.push(
+      'health_headers contains Caddy placeholders (Full-Upstream/target_upstream); the app probe sends only literal headers',
+    );
+  }
+
+  // ---- golden counts ----
+  for (const [key, expected] of Object.entries(GOLDEN_COUNTS)) {
+    if (counts[key] !== expected) {
+      errors.push(`golden count ${key}: expected ${expected}, got ${counts[key]}`);
+    }
+  }
+
+  // ---- verified per-site fixes ----
+  const twitch = caddy('twitch');
+  for (const host of ['c.media-amazon.com', 'ml.media-amazon.com', 'a0.awsstatic.com', 'pv.media-amazon.com']) {
+    expect(twitch.includes(`https://${host}`), `twitch: missing CloudFront alias ${host}`);
+  }
+  expect(twitch.includes('tls_server_name static.twitchcdn.net'), 'twitch: missing static.twitchcdn.net SNI');
+  expect(
+    (twitch.match(/websocket-9\.us-west-2\.prod\.twitchircedge\.twitch\.a2z\.com/g) || []).length >= 2,
+    'twitch: chat blocks must use websocket-9...a2z.com',
+  );
+  expect((twitch.match(/^\s*health_uri\b/gm) || []).length === 0, 'twitch: unexpected health_uri');
+
+  const discord = byId.get('discord');
+  expect(Boolean(discord), 'discord: rule missing');
+  if (discord) {
+    expect(discord.domains.length === 50, `discord: expected 50 hosts, got ${discord.domains.length}`);
+    for (const host of [
+      'gateway.discord.gg',
+      'remote-auth-gateway.discord.gg',
+      'discord-attachments-uploads-prd.storage.googleapis.com',
+    ]) {
+      expect(discord.domains.includes(host), `discord: missing host ${host}`);
+    }
+  }
+  const discordCaddy = caddy('discord');
+  expect(/tls_server_name\s+"?dcgg"?/.test(discordCaddy), 'discord: missing dcgg SNI');
+  expect(
+    discordCaddy.includes('dlds.steam302.xyz') && discordCaddy.includes('dlds2.steam302.xyz'),
+    'discord: missing dlds/dlds2 relays',
+  );
+  expect(discordCaddy.includes('health_uri /cdn-cgi/trace'), 'discord: missing /cdn-cgi/trace health check');
+  expect(discordCaddy.includes('health_status 4xx'), 'discord: missing health_status 4xx');
+
+  const nexus = caddy('nexusmods');
+  for (const host of [
+    'parsec.app.cdn.cloudflare.net',
+    'nexusmods.com.cdn.cloudflare.net',
+    'deepl.com.cdn.cloudflare.net',
+    'www.steamgriddb.com.cdn.cloudflare.net',
+  ]) {
+    expect(nexus.includes(`https://${host}`), `nexusmods: missing Cloudflare CNAME ${host}`);
+  }
+
+  const soop = caddy('sooplive');
+  expect(Boolean(soop), 'sooplive: overlay rule missing');
+  expect(soop.includes('x.sni.global.fastly.net'), 'sooplive: missing x.sni global.fastly.net VOD upstream');
+
+  // ---- rule-level cdn tags ----
+  const cdnMap = cdnTagsByRule(rulesIni);
+  const unknownProviders = new Map();
+  for (const [id, tags] of cdnMap) {
+    for (const tag of tags) {
+      const lower = tag.toLowerCase();
+      if (!CDN_KNOWN.has(lower)) {
+        errors.push(`cdn tag [${id}]: unknown provider ${tag}`);
+      } else if (!CDN_APP_CONSUMED.has(lower)) {
+        unknownProviders.set(lower, (unknownProviders.get(lower) || 0) + 1);
+      }
+    }
+  }
+  for (const [provider, n] of unknownProviders) {
+    warnings.push(
+      `cdn tag ${provider} on ${n} rule(s) is metadata only: the app IP preference currently consumes CloudFront/Fastly`,
+    );
+  }
+  for (const [id, expected] of Object.entries(EXPECTED_CDN_TAGS)) {
+    const actual = new Set((cdnMap.get(id) || []).map((tag) => tag.toLowerCase()));
+    for (const tag of expected) {
+      expect(actual.has(tag.toLowerCase()), `cdn tag [${id}]: expected ${tag}`);
+    }
+  }
+  // Fastly is allowed only on rules that opt in; the app additionally excludes the Fastly front
+  // ends themselves (twitch.map.fastly.net / x.sni.global.fastly.net) from the Fastly pool.
+  for (const [id, front] of [
+    ['twitch', 'twitch.map.fastly.net'],
+    ['sooplive', 'x.sni.global.fastly.net'],
+  ]) {
+    if (caddy(id).includes(front)) {
+      const actual = new Set((cdnMap.get(id) || []).map((tag) => tag.toLowerCase()));
+      expect(actual.has('fastly'), `cdn tag [${id}]: ${front} requires Fastly tag`);
+    }
+  }
+
+  return { errors, warnings, capabilities, cdnTags: Object.fromEntries(cdnMap) };
+}
+
+function printAudit(audit, label) {
+  console.log(
+    `rule audit (${label}): PNA_CORS ${audit.capabilities.PNA_CORS}, header_down ${audit.capabilities.header_down}, ` +
+      `health_uri ${audit.capabilities.health_uri}, health_headers ${audit.capabilities.health_headers}, ` +
+      `dynamic a ${audit.capabilities.dynamic_a}, cdn tags ${audit.capabilities.cdn_tags}, github SNI ${audit.capabilities.github_sni}`,
+  );
+  for (const warning of audit.warnings) console.warn(`rule audit warning: ${warning}`);
+  if (audit.errors.length) {
+    fail(`rule golden/capability audit failed:\n  - ${audit.errors.join('\n  - ')}`);
+  }
+}
+
+function auditCheckedInRules() {
+  const rulesIni = fs.readFileSync(RULES_FILE, 'utf8');
+  const rawSections = parseSections(rulesIni);
+  const analyzed = analyzePlain(plaintextSections(rawSections));
+  const rulesSection = findSection(rawSections, 'Rules');
+  const enabled = unique(
+    String(rulesSection?.fields.enabled || '')
+      .split(',')
+      .map((id) => id.trim())
+      .filter(Boolean),
+  );
+  const overlayCount = analyzed.rules.filter((rule) => rule.id.toLowerCase() === 'sooplive').length;
+  const counts = {
+    official: analyzed.rules.length - overlayCount,
+    overlay: overlayCount,
+    enabled: enabled.length,
+    ...hostsAndUpstreams(analyzed.rules),
+  };
+  return { rulesIni, rules: analyzed.rules, counts };
+}
+
 async function main() {
+  if (process.env.GITHUB_SNI && !['Github', '{host}'].includes(process.env.GITHUB_SNI)) {
+    fail(`GITHUB_SNI must be "Github" or "{host}", got ${JSON.stringify(process.env.GITHUB_SNI)}`);
+  }
+  if (process.env.CHECK_ONLY === '1') {
+    const { rulesIni, rules, counts } = auditCheckedInRules();
+    const audit = auditRuleSet(rulesIni, rules, counts);
+    printAudit(audit, 'CHECK_ONLY');
+    console.log('CHECK_ONLY: existing rules.ini passed the audit; nothing written');
+    return;
+  }
   const response = await fetch(RULES_URL, {
     headers: { 'user-agent': 'rust-speedup/0.1' },
     signal: AbortSignal.timeout(30000),
@@ -988,6 +1189,16 @@ async function main() {
     fail('plaintext rules have duplicate ids');
   }
 
+  // Capability report + golden assertions + CDN tag constraints. Any failure stops publishing
+  // before rules.ini/snapshot/latest.json are written.
+  const audit = auditRuleSet(rulesIni, allRules, {
+    official: official.rules.length,
+    overlay: overlay.rules.length,
+    enabled: enabled.length,
+    ...counts,
+  });
+  printAudit(audit, 'build');
+
   const shortSha = upstreamSha.slice(0, 8);
   const snapshotVersion = `${version}-${shortSha}`;
   const snapshot = {
@@ -1044,6 +1255,15 @@ async function main() {
       '',
     ].join('\n');
   }
+  changelog +=
+    '\n' +
+    [
+      `- Capability report: PNA_CORS ${audit.capabilities.PNA_CORS}, header_down ${audit.capabilities.header_down}, ` +
+        `health_uri ${audit.capabilities.health_uri}, health_headers ${audit.capabilities.health_headers}, ` +
+        `dynamic a ${audit.capabilities.dynamic_a}, cdn tags ${audit.capabilities.cdn_tags}`,
+      `- Golden/capability audit: passed; GitHub SNI A/B default ${audit.capabilities.github_sni}`,
+      '',
+    ].join('\n');
   const changelogFile = `changelog/${version}.md`;
 
   const payload = {
